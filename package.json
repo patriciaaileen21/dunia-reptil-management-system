@@ -1,0 +1,9 @@
+{
+  "name": "dunia-reptil-management-system-2",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {"seed": "node scripts/seed.js", "dev": "netlify dev"},
+  "dependencies": {"@netlify/functions":"^3.0.0","bcryptjs":"^2.4.3","pg":"^8.13.1"},
+  "devDependencies": {"netlify-cli":"^17.37.2"}
+}
