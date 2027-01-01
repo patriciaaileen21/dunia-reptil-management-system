@@ -1,113 +1,161 @@
-import {Pool} from 'pg';
-import bcrypt from 'bcryptjs';
-import crypto from 'node:crypto';
-const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.NODE_ENV==='production'?{rejectUnauthorized:false}:undefined,max:5});
-const roles=['owner','admin','gudang','purchasing'];
-const cookieName='drms_session';
-const json=(statusCode,body,headers={})=>({statusCode,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...headers},body:JSON.stringify(body)});
-const sha=s=>crypto.createHmac('sha256',process.env.SESSION_SECRET||'development-only-change-me').update(s).digest('hex');
-const random=()=>crypto.randomBytes(32).toString('hex');
-const cookie=(v,maxAge,secure=true)=>`${cookieName}=${v}; Path=/; HttpOnly; ${secure?'Secure; ':''}SameSite=Lax; Max-Age=${maxAge}`;
-const parseCookies=s=>Object.fromEntries((s||'').split(';').map(x=>x.trim().split(/=(.*)/s).slice(0,2)).filter(x=>x.length===2));
-const log=async(c,{user=null,email=null,action,target=null,id=null,detail='',ip=''})=>{try{await c.query('INSERT INTO activity_logs(id_user,email_percobaan,aksi,tabel_target,id_data,detail_ringkas,ip_address) VALUES($1,$2,$3,$4,$5,$6,$7)',[user,email,action,target,id,String(detail).slice(0,500),ip]);}catch{}};
-const id=(e)=>String(e||'').trim();
-const str=(v,max=5000)=>{if(v==null)return null;const s=String(v).trim();if(s.length>max)throw new Error('Input terlalu panjang');return s;};
-const num=(v,min=0,max=1e12)=>{const n=Number(v);if(!Number.isFinite(n)||n<min||n>max)throw new Error('Angka tidak valid');return n;};
-const allowed=(v,a)=>{if(!a.includes(v))throw new Error('Pilihan tidak valid');return v;};
-async function auth(event){const token=parseCookies(event.headers.cookie||'')[cookieName];if(!token)return null;const r=await pool.query(`SELECT s.token_hash,s.csrf_token,s.expires_at,u.id_login,u.nama_lengkap,u.email,u.role,u.status_data FROM auth_sessions s JOIN users u ON u.id_login=s.id_login WHERE s.token_hash=$1 AND s.expires_at>now()`,[sha(token)]);if(!r.rowCount||r.rows[0].status_data!=='aktif'){if(r.rowCount)await pool.query('DELETE FROM auth_sessions WHERE token_hash=$1',[sha(token)]);return null;}return {...r.rows[0],token};}
-const requireRole=(u,rs)=>!!u&&rs.includes(u.role);
-const selectByRole=(role)=>role==='owner'?`id_produk,nama_produk,tgl_masuk,stok_saat_ini,satuan,stok_minimum,harga_beli,harga_jual,nama_vendor,catatan`:role==='admin'?`id_produk,nama_produk,stok_saat_ini,satuan,harga_jual,CASE WHEN stok_saat_ini=0 THEN 'Habis' WHEN stok_saat_ini<=stok_minimum THEN 'Menipis' ELSE 'Aman' END AS status_stok`:role==='purchasing'?`id_produk,nama_produk,stok_saat_ini,satuan,harga_beli,harga_jual,nama_vendor,catatan`:`id_produk,nama_produk,tgl_masuk,stok_saat_ini,satuan,stok_minimum,harga_beli,harga_jual,nama_vendor,catatan,id_supplier`;
-export const handler = async (event) => { const method=event.httpMethod, path=(event.path||'').replace(/^.*?\/api/,'/api').replace(/\/$/,'')||'/api';
- let body={};try{body=event.body?JSON.parse(event.body):{};}catch{return json(400,{error:'Permintaan tidak valid'});}
- const ip=event.headers['x-nf-client-connection-ip']||event.headers['client-ip']||'';
- const u=await auth(event);
- try{
-  if(path==='/api/auth/login'&&method==='POST'){
-   if(process.env.NODE_ENV==='production'&&(!process.env.SESSION_SECRET||Buffer.byteLength(process.env.SESSION_SECRET)<32))return json(503,{error:'Konfigurasi keamanan server belum lengkap.'});
-   if(process.env.NODE_ENV==='production'&&process.env.STARTER_PASSWORDS_ROTATED!=='true')return json(503,{error:'Sistem belum diaktifkan untuk produksi.'});
-   const email=str(body.email,254)?.toLowerCase()||'',password=String(body.password||'');
-   const recent=await pool.query(`SELECT count(*)::int n FROM login_attempts WHERE ip_address=$1 AND email=$2 AND attempted_at>now()-interval '15 minutes'`,[ip,email]);
-   if(recent.rows[0].n>=5)return json(429,{error:'Terlalu banyak percobaan. Coba lagi dalam 15 menit.'});
-   const q=await pool.query('SELECT id_login,nama_lengkap,email,password_hash,role,status_data FROM users WHERE email=$1',[email]);
-   const ok=q.rowCount&&q.rows[0].status_data==='aktif'&&await bcrypt.compare(password,q.rows[0].password_hash);
-   if(!ok){await pool.query('INSERT INTO login_attempts(ip_address,email) VALUES($1,$2)',[ip,email]);await log(pool,{email,action:'login_gagal',target:'users',detail:'Autentikasi gagal',ip});return json(401,{error:'Email atau password salah'});}
-   await pool.query('DELETE FROM login_attempts WHERE ip_address=$1 AND email=$2',[ip,email]);const token=random(),csrf=random();await pool.query('INSERT INTO auth_sessions(token_hash,id_login,csrf_token,expires_at) VALUES($1,$2,$3,now()+interval \'8 hours\')',[sha(token),q.rows[0].id_login,csrf]);await pool.query('UPDATE users SET last_login=now(),updated_at=now() WHERE id_login=$1',[q.rows[0].id_login]);await log(pool,{user:q.rows[0].id_login,email,action:'login_sukses',target:'users',id:q.rows[0].id_login,ip});return json(200,{user:{id_login:q.rows[0].id_login,nama_lengkap:q.rows[0].nama_lengkap,email,role:q.rows[0].role},csrf_token:csrf},{'Set-Cookie':cookie(token,28800,event.headers['x-forwarded-proto']!=='http')});
-  }
-  if(path==='/api/auth/logout'&&method==='POST'){if(u)await pool.query('DELETE FROM auth_sessions WHERE token_hash=$1',[sha(u.token)]);return json(200,{ok:true},{'Set-Cookie':cookie('',0,event.headers['x-forwarded-proto']!=='http')});}
-  if(!u)return json(401,{error:'Sesi tidak valid. Silakan login kembali.'});
-  if(method!=='GET'&&method!=='HEAD'){
-   const origin=event.headers.origin,host=event.headers.host;if(!origin)return json(403,{error:'Origin tidak diizinkan'});try{if(new URL(origin).host!==host)return json(403,{error:'Origin tidak diizinkan'});}catch{return json(403,{error:'Origin tidak diizinkan'});}
-   if(event.headers['x-csrf-token']!==u.csrf_token)return json(403,{error:'Token keamanan tidak valid'});
-  }
-  const p=path.split('/').filter(Boolean);const resource=p[1];
-  if(resource==='me'&&method==='GET')return json(200,{user:{id_login:u.id_login,nama_lengkap:u.nama_lengkap,email:u.email,role:u.role},csrf_token:u.csrf_token});
-  if(resource==='owner'){
-   if(!requireRole(u,['owner']))return json(403,{error:'Akses ditolak'});
-   if(p[2]==='dashboard'&&method==='GET'){
-    const start=event.queryStringParameters?.start||'1900-01-01',end=event.queryStringParameters?.end||'2999-12-31';
-    const [sum,channels,trends,low,best]=await Promise.all([
-     pool.query(`SELECT COALESCE(sum(total_pembayaran),0) revenue,COALESCE(sum(laba_kotor),0) profit,COALESCE(sum(qty),0) units,count(*)::int count FROM transactions WHERE status_data='aktif' AND tgl_transaksi BETWEEN $1 AND $2`,[start,end]),
-     pool.query(`SELECT sumber_penjualan,COALESCE(sum(total_pembayaran),0) total FROM transactions WHERE status_data='aktif' AND tgl_transaksi BETWEEN $1 AND $2 GROUP BY sumber_penjualan`,[start,end]),
-     pool.query(`SELECT to_char(tgl_transaksi,'YYYY-MM-DD') tanggal,sum(total_pembayaran) total FROM transactions WHERE status_data='aktif' AND tgl_transaksi BETWEEN $1 AND $2 GROUP BY tgl_transaksi ORDER BY tgl_transaksi`,[start,end]),
-     pool.query(`SELECT id_produk,nama_produk,stok_saat_ini AS jumlah FROM products WHERE status_data='aktif' AND stok_saat_ini<=stok_minimum ORDER BY stok_saat_ini,nama_produk`),
-     pool.query(`SELECT p.nama_produk,sum(t.qty)::int qty FROM transactions t JOIN products p ON p.id_produk=t.id_produk WHERE t.status_data='aktif' AND t.tgl_transaksi BETWEEN $1 AND $2 GROUP BY p.id_produk,p.nama_produk ORDER BY qty DESC LIMIT 5`,[start,end])
-    ]);return json(200,{kpi:sum.rows[0],channels:channels.rows,trends:trends.rows,low_stock:low.rows,best_sellers:best.rows,today:new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date())});
-   }
-   if(p[2]==='export'&&method==='GET'){
-    const table=event.queryStringParameters?.table;const map={transactions:`SELECT id_transaksi,tgl_transaksi,sumber_penjualan,id_produk,qty,diskon,harga_jual_saat_tx AS harga_jual,total_pembayaran,metode_pembayaran,catatan FROM transactions WHERE status_data='aktif'`,products:`SELECT id_produk,nama_produk,tgl_masuk,stok_saat_ini,satuan,stok_minimum,harga_beli,harga_jual,nama_vendor,catatan FROM products WHERE status_data='aktif'`,customers:`SELECT id_pelanggan,nama_pelanggan,nomor_telepon,kota_domisili FROM customers WHERE status_data='aktif'`,suppliers:`SELECT id_supplier,nama_vendor,kontak_pic,nomor_telepon,alamat,catatan FROM suppliers WHERE status_data='aktif'`};if(!map[table])return json(400,{error:'Tabel ekspor tidak diizinkan'});const r=await pool.query(map[table]);const safe=r.rows.map(row=>Object.fromEntries(Object.entries(row).map(([k,v])=>[k,typeof v==='string'&&/^[=+\-@\t\r]/.test(v)?`'${v}`:v])));await log(pool,{user:u.id_login,action:'export',target:table,detail:`Ekspor ${safe.length} baris`,ip});return json(200,{rows:safe});
-   }
-  }
-  if(resource==='users'){
-   if(!requireRole(u,['owner']))return json(403,{error:'Akses ditolak'});
-   const role=event.queryStringParameters?.role;if(role&&!roles.includes(role))return json(400,{error:'Role tidak valid'});
-   if(method==='GET'){const r=await pool.query(`SELECT id_login,nama_lengkap,email,role,last_login FROM users WHERE ($1::text IS NULL OR role=$1) ORDER BY id_login`,[role||null]);return json(200,{rows:r.rows});}
-   const target=id(p[2]||body.id_login);
-   if(method==='POST'||method==='PUT'){
-    const name=str(body.nama_lengkap,120),email=str(body.email,254)?.toLowerCase(),roleIn=allowed(body.role||role,roles);if(!name||!email||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return json(400,{error:'Nama dan email valid wajib diisi'});
-    if(method==='POST'){if(!body.password||String(body.password).length<8||body.password!==body.confirm_password)return json(400,{error:'Password minimal 8 karakter dan konfirmasi harus cocok'});const hash=await bcrypt.hash(String(body.password),12);const r=await pool.query(`INSERT INTO users(nama_lengkap,email,password_hash,role) VALUES($1,$2,$3,$4) RETURNING id_login,nama_lengkap,email,role,last_login`,[name,email,hash,roleIn]);await log(pool,{user:u.id_login,action:'akun_tambah',target:'users',id:r.rows[0].id_login,ip});return json(201,{row:r.rows[0]});}
-    const vals=[name,email,roleIn,target];let sql='UPDATE users SET nama_lengkap=$1,email=$2,role=$3,updated_at=now() WHERE id_login=$4 AND status_data=\'aktif\'';if(body.password){if(String(body.password).length<8||body.password!==body.confirm_password)return json(400,{error:'Password minimal 8 karakter dan konfirmasi harus cocok'});vals.push(await bcrypt.hash(String(body.password),12));sql=sql.replace('updated_at=now()','password_hash=$5,updated_at=now()');}const r=await pool.query(sql+' RETURNING id_login,nama_lengkap,email,role,last_login',vals);if(!r.rowCount)return json(404,{error:'Akun tidak ditemukan'});await log(pool,{user:u.id_login,action:'akun_edit',target:'users',id:target,ip});return json(200,{row:r.rows[0]});
-   }
-   if(method==='DELETE'){if(target===u.id_login)return json(400,{error:'Akun sendiri tidak dapat dinonaktifkan'});const c=await pool.connect();try{await c.query('BEGIN');const q=await c.query('SELECT role FROM users WHERE id_login=$1 AND status_data=\'aktif\' FOR UPDATE',[target]);if(!q.rowCount){await c.query('ROLLBACK');return json(404,{error:'Akun tidak ditemukan'});}if(q.rows[0].role==='owner'){const n=await c.query(`SELECT count(*)::int n FROM users WHERE role='owner' AND status_data='aktif'`);if(n.rows[0].n<=1){await c.query('ROLLBACK');return json(400,{error:'Minimal satu akun owner harus tetap aktif'});}}await c.query(`UPDATE users SET status_data='nonaktif',updated_at=now() WHERE id_login=$1`,[target]);await c.query('DELETE FROM auth_sessions WHERE id_login=$1',[target]);await log(c,{user:u.id_login,action:'akun_nonaktif',target:'users',id:target,ip});await c.query('COMMIT');return json(200,{ok:true});}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}
-  }
-  if(resource==='products'){
-   if(method==='GET'){
-    if(p[2]==='monitoring'){if(!requireRole(u,['owner','gudang']))return json(403,{error:'Akses ditolak'});const r=await pool.query(`SELECT r.id_restock,r.tgl_restok,p.nama_produk,r.qty_masuk,p.stok_saat_ini,s.nama_vendor,r.catatan FROM restocks r JOIN products p ON p.id_produk=r.id_produk JOIN suppliers s ON s.id_supplier=r.id_supplier WHERE r.status_data='aktif' ORDER BY r.tgl_restok DESC,r.id_restock`);return json(200,{rows:r.rows});}
-    if(!requireRole(u,['owner','admin','gudang','purchasing']))return json(403,{error:'Akses ditolak'});const mode=event.queryStringParameters?.mode;if(mode==='lookup'){if(!requireRole(u,['admin','owner']))return json(403,{error:'Akses ditolak'});const r=await pool.query(`SELECT id_produk,nama_produk,harga_jual,stok_saat_ini FROM products WHERE status_data='aktif' ORDER BY nama_produk`);return json(200,{rows:r.rows});}
-    const r=await pool.query(`SELECT ${selectByRole(u.role)} FROM products WHERE status_data='aktif' ORDER BY nama_produk`);return json(200,{rows:r.rows});
-   }
-   if(!requireRole(u,['owner','gudang']))return json(403,{error:'Akses ditolak'});const target=p[2]||body.id_produk;
-   if(method==='POST'||method==='PUT'){const name=str(body.nama_produk,160),unit=str(body.satuan,40),qty=num(body.stok_saat_ini??body.qty,0,2147483647),min=num(body.stok_minimum,0,2147483647),buy=num(body.harga_beli),sell=num(body.harga_jual);if(!name||!unit)return json(400,{error:'Nama produk dan satuan wajib diisi'});const vendor=str(body.nama_vendor,160),sup=body.id_supplier||null;if(sup){const s=await pool.query(`SELECT nama_vendor FROM suppliers WHERE id_supplier=$1 AND status_data='aktif'`,[sup]);if(!s.rowCount)return json(400,{error:'Supplier tidak valid'});}
-    if(method==='POST'){const r=await pool.query(`INSERT INTO products(nama_produk,stok_saat_ini,satuan,stok_minimum,harga_beli,harga_jual,id_supplier,nama_vendor,catatan,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id_produk,nama_produk,tgl_masuk,stok_saat_ini,satuan,stok_minimum,harga_beli,harga_jual,nama_vendor,catatan`,[name,qty,unit,min,buy,sell,sup,vendor,str(body.catatan),u.id_login]);await log(pool,{user:u.id_login,action:'produk_tambah',target:'products',id:r.rows[0].id_produk,ip});return json(201,{row:r.rows[0]});}
-    const r=await pool.query(`UPDATE products SET nama_produk=$1,stok_saat_ini=$2,satuan=$3,stok_minimum=$4,harga_beli=$5,harga_jual=$6,id_supplier=$7,nama_vendor=$8,catatan=$9,updated_at=now() WHERE id_produk=$10 AND status_data='aktif' RETURNING id_produk`,[name,qty,unit,min,buy,sell,sup,vendor,str(body.catatan),target]);if(!r.rowCount)return json(404,{error:'Produk tidak ditemukan'});await log(pool,{user:u.id_login,action:'produk_edit',target:'products',id:target,ip});return json(200,{ok:true});}
-   if(method==='DELETE'){const r=await pool.query(`UPDATE products SET status_data='nonaktif',updated_at=now() WHERE id_produk=$1 AND status_data='aktif' RETURNING id_produk`,[target]);if(!r.rowCount)return json(404,{error:'Produk tidak ditemukan'});await log(pool,{user:u.id_login,action:'produk_nonaktif',target:'products',id:target,ip});return json(200,{ok:true});}
-  }
-  if(resource==='suppliers'){
-   if(!requireRole(u,['owner','purchasing','gudang']))return json(403,{error:'Akses ditolak'});
-   if(method==='GET'){const cols=u.role==='gudang'?'id_supplier,nama_vendor':'id_supplier,nama_vendor,kontak_pic,nomor_telepon,alamat,catatan';const r=await pool.query(`SELECT ${cols} FROM suppliers WHERE status_data='aktif' ORDER BY nama_vendor`);return json(200,{rows:r.rows});}
-   if(!requireRole(u,['owner','purchasing']))return json(403,{error:'Akses ditolak'});const target=p[2]||body.id_supplier;
-   if(method==='POST'||method==='PUT'){const name=str(body.nama_vendor,160);if(!name)return json(400,{error:'Nama vendor wajib diisi'});const args=[name,str(body.kontak_pic,120),str(body.nomor_telepon,30),str(body.alamat,3000),str(body.catatan) ?? '',u.id_login];if(method==='POST'){const r=await pool.query(`INSERT INTO suppliers(nama_vendor,kontak_pic,nomor_telepon,alamat,catatan,created_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING id_supplier,nama_vendor,kontak_pic,nomor_telepon,alamat,catatan`,args);await log(pool,{user:u.id_login,action:'supplier_tambah',target:'suppliers',id:r.rows[0].id_supplier,ip});return json(201,{row:r.rows[0]});}const r=await pool.query(`UPDATE suppliers SET nama_vendor=$1,kontak_pic=$2,nomor_telepon=$3,alamat=$4,catatan=$5,updated_at=now() WHERE id_supplier=$6 AND status_data='aktif' RETURNING id_supplier`,[...args.slice(0,5),target]);if(!r.rowCount)return json(404,{error:'Supplier tidak ditemukan'});await log(pool,{user:u.id_login,action:'supplier_edit',target:'suppliers',id:target,ip});return json(200,{ok:true});}
-   if(method==='DELETE'){const r=await pool.query(`UPDATE suppliers SET status_data='nonaktif',updated_at=now() WHERE id_supplier=$1 AND status_data='aktif' RETURNING id_supplier`,[target]);if(!r.rowCount)return json(404,{error:'Supplier tidak ditemukan'});await log(pool,{user:u.id_login,action:'supplier_nonaktif',target:'suppliers',id:target,ip});return json(200,{ok:true});}
-  }
-  if(resource==='customers'){
-   if(!requireRole(u,['owner','admin']))return json(403,{error:'Akses ditolak'});const target=p[2]||body.id_pelanggan;
-   if(method==='GET'){const r=await pool.query(`SELECT id_pelanggan,nama_pelanggan,nomor_telepon,kota_domisili FROM customers WHERE status_data='aktif' ORDER BY nama_pelanggan`);return json(200,{rows:r.rows});}
-   if(method==='POST'||method==='PUT'){const name=str(body.nama_pelanggan,160),phone=str(body.nomor_telepon,30);if(!name||!phone||!/^\+?[0-9\s().-]{8,20}$/.test(phone))return json(400,{error:'Nama dan nomor WhatsApp valid wajib diisi'});if(method==='POST'){const r=await pool.query(`INSERT INTO customers(nama_pelanggan,nomor_telepon,kota_domisili,created_by) VALUES($1,$2,$3,$4) RETURNING id_pelanggan,nama_pelanggan,nomor_telepon,kota_domisili`,[name,phone,str(body.kota_domisili,120),u.id_login]);await log(pool,{user:u.id_login,action:'pelanggan_tambah',target:'customers',id:r.rows[0].id_pelanggan,ip});return json(201,{row:r.rows[0]});}const r=await pool.query(`UPDATE customers SET nama_pelanggan=$1,nomor_telepon=$2,kota_domisili=$3,updated_at=now() WHERE id_pelanggan=$4 AND status_data='aktif'`,[name,phone,str(body.kota_domisili,120),target]);if(!r.rowCount)return json(404,{error:'Pelanggan tidak ditemukan'});await log(pool,{user:u.id_login,action:'pelanggan_edit',target:'customers',id:target,ip});return json(200,{ok:true});}
-   if(method==='DELETE'){const r=await pool.query(`UPDATE customers SET status_data='nonaktif',updated_at=now() WHERE id_pelanggan=$1 AND status_data='aktif'`,[target]);if(!r.rowCount)return json(404,{error:'Pelanggan tidak ditemukan'});await log(pool,{user:u.id_login,action:'pelanggan_nonaktif',target:'customers',id:target,ip});return json(200,{ok:true});}
-  }
-  if(resource==='transactions'){
-   if(!requireRole(u,['owner','admin']))return json(403,{error:'Akses ditolak'});const target=p[2]||body.id_transaksi;
-   if(method==='GET'){if(p[2]){const r=await pool.query(`SELECT t.id_transaksi,t.tgl_transaksi,t.sumber_penjualan,t.id_produk,p.nama_produk AS pilih_produk,t.qty,t.diskon,t.harga_jual_saat_tx AS harga_jual,t.total_pembayaran,t.metode_pembayaran,t.catatan FROM transactions t JOIN products p ON p.id_produk=t.id_produk WHERE t.id_transaksi=$1 AND t.status_data='aktif'`,[p[2]]);return r.rowCount?json(200,{row:r.rows[0]}):json(404,{error:'Transaksi tidak ditemukan'});}const r=await pool.query(`SELECT t.id_transaksi,t.tgl_transaksi,t.sumber_penjualan,t.id_produk,p.nama_produk AS pilih_produk,t.qty,t.diskon,t.harga_jual_saat_tx AS harga_jual,t.total_pembayaran,t.metode_pembayaran,t.catatan FROM transactions t JOIN products p ON p.id_produk=t.id_produk WHERE t.status_data='aktif' ORDER BY t.tgl_transaksi DESC,t.id_transaksi`);return json(200,{rows:r.rows});}
-   if(method==='POST'||method==='PUT'){const src=allowed(body.sumber_penjualan,['Shopee','Offline']),pay=allowed(body.metode_pembayaran,['Shopee Pay','Transfer Bank','Cash']),prod=id(body.id_produk),qty=num(body.qty,1,2147483647),discount=num(body.diskon||0,0);const c=await pool.connect();try{await c.query('BEGIN');let old=null;if(method==='PUT'){const o=await c.query(`SELECT id_produk,qty FROM transactions WHERE id_transaksi=$1 AND status_data='aktif' FOR UPDATE`,[target]);if(!o.rowCount){await c.query('ROLLBACK');return json(404,{error:'Transaksi tidak ditemukan'});}old=o.rows[0];await c.query('UPDATE products SET stok_saat_ini=stok_saat_ini+$1 WHERE id_produk=$2',[old.qty,old.id_produk]);}
-    const pr=await c.query(`SELECT harga_jual,harga_beli,stok_saat_ini FROM products WHERE id_produk=$1 AND status_data='aktif' FOR UPDATE`,[prod]);if(!pr.rowCount){await c.query('ROLLBACK');return json(400,{error:'Produk tidak ditemukan'});}const price=Number(pr.rows[0].harga_jual),cost=Number(pr.rows[0].harga_beli),stock=Number(pr.rows[0].stok_saat_ini);if(stock<qty){await c.query('ROLLBACK');return json(409,{error:'Stok tidak mencukupi'});}if(discount>price*qty){await c.query('ROLLBACK');return json(400,{error:'Diskon melebihi subtotal'});}const total=price*qty-discount,profit=total-cost*qty;await c.query('UPDATE products SET stok_saat_ini=stok_saat_ini-$1,updated_at=now() WHERE id_produk=$2',[qty,prod]);let out;if(method==='POST'){out=await c.query(`INSERT INTO transactions(tgl_transaksi,sumber_penjualan,id_produk,qty,diskon,harga_jual_saat_tx,harga_beli_saat_tx,total_pembayaran,laba_kotor,metode_pembayaran,catatan,id_user) VALUES((now() AT TIME ZONE 'Asia/Jakarta')::date,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id_transaksi`,[src,prod,qty,discount,price,cost,total,profit,pay,str(body.catatan),u.id_login]);}else{out=await c.query(`UPDATE transactions SET sumber_penjualan=$1,id_produk=$2,qty=$3,diskon=$4,harga_jual_saat_tx=$5,harga_beli_saat_tx=$6,total_pembayaran=$7,laba_kotor=$8,metode_pembayaran=$9,catatan=$10,updated_at=now() WHERE id_transaksi=$11 RETURNING id_transaksi`,[src,prod,qty,discount,price,cost,total,profit,pay,str(body.catatan),target]);}await log(c,{user:u.id_login,action:method==='POST'?'transaksi_tambah':'transaksi_edit',target:'transactions',id:out.rows[0].id_transaksi,ip});await c.query('COMMIT');return json(method==='POST'?201:200,{id_transaksi:out.rows[0].id_transaksi,total_pembayaran:total});}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}
-   if(method==='DELETE'){const c=await pool.connect();try{await c.query('BEGIN');const t=await c.query(`SELECT id_produk,qty FROM transactions WHERE id_transaksi=$1 AND status_data='aktif' FOR UPDATE`,[target]);if(!t.rowCount){await c.query('ROLLBACK');return json(404,{error:'Transaksi tidak ditemukan'});}await c.query(`UPDATE products SET stok_saat_ini=stok_saat_ini+$1 WHERE id_produk=$2`,[t.rows[0].qty,t.rows[0].id_produk]);await c.query(`UPDATE transactions SET status_data='nonaktif',updated_at=now() WHERE id_transaksi=$1`,[target]);await log(c,{user:u.id_login,action:'transaksi_nonaktif',target:'transactions',id:target,ip});await c.query('COMMIT');return json(200,{ok:true});}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}
-  }
-  if(resource==='restocks'){
-   if(!requireRole(u,['owner','gudang']))return json(403,{error:'Akses ditolak'});const target=p[2]||body.id_restock;
-   if(method==='GET'){const r=await pool.query(`SELECT r.id_restock,r.tgl_restok,r.id_produk,p.nama_produk,r.qty_masuk,p.stok_saat_ini,r.id_supplier,s.nama_vendor,r.catatan FROM restocks r JOIN products p ON p.id_produk=r.id_produk JOIN suppliers s ON s.id_supplier=r.id_supplier WHERE r.status_data='aktif' ORDER BY r.tgl_restok DESC`);return json(200,{rows:r.rows});}
-   if(method==='POST'||method==='PUT'){const prod=id(body.id_produk),sup=id(body.id_supplier),qty=num(body.qty_masuk,1,2147483647);const c=await pool.connect();try{await c.query('BEGIN');if(method==='PUT'){const old=await c.query(`SELECT id_produk,qty_masuk FROM restocks WHERE id_restock=$1 AND status_data='aktif' FOR UPDATE`,[target]);if(!old.rowCount){await c.query('ROLLBACK');return json(404,{error:'Restock tidak ditemukan'});}if(old.rows[0].id_produk!==prod){await c.query('ROLLBACK');return json(400,{error:'Produk restock tidak dapat diganti saat edit'});}const available=await c.query('SELECT stok_saat_ini FROM products WHERE id_produk=$1 FOR UPDATE',[prod]);if(!available.rowCount||Number(available.rows[0].stok_saat_ini)<Number(old.rows[0].qty_masuk)){await c.query('ROLLBACK');return json(409,{error:'Restock tidak dapat diedit karena stok terkait sudah terjual atau digunakan'});}await c.query(`UPDATE products SET stok_saat_ini=stok_saat_ini-$1 WHERE id_produk=$2`,[old.rows[0].qty_masuk,prod]);}
-    const pr=await c.query(`SELECT id_produk FROM products WHERE id_produk=$1 AND status_data='aktif' FOR UPDATE`,[prod]);const sp=await c.query(`SELECT id_supplier FROM suppliers WHERE id_supplier=$1 AND status_data='aktif'`,[sup]);if(!pr.rowCount||!sp.rowCount){await c.query('ROLLBACK');return json(400,{error:'Produk atau supplier tidak valid'});}await c.query(`UPDATE products SET stok_saat_ini=stok_saat_ini+$1,tgl_restok_terakhir=(now() AT TIME ZONE 'Asia/Jakarta')::date,updated_at=now() WHERE id_produk=$2`,[qty,prod]);let out;if(method==='POST')out=await c.query(`INSERT INTO restocks(id_produk,qty_masuk,id_supplier,catatan,id_user) VALUES($1,$2,$3,$4,$5) RETURNING id_restock`,[prod,qty,sup,str(body.catatan),u.id_login]);else out=await c.query(`UPDATE restocks SET qty_masuk=$1,id_supplier=$2,catatan=$3,updated_at=now() WHERE id_restock=$4 RETURNING id_restock`,[qty,sup,str(body.catatan),target]);await log(c,{user:u.id_login,action:method==='POST'?'restock_tambah':'restock_edit',target:'restocks',id:out.rows[0].id_restock,ip});await c.query('COMMIT');return json(method==='POST'?201:200,{id_restock:out.rows[0].id_restock});}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}
-   if(method==='DELETE'){const c=await pool.connect();try{await c.query('BEGIN');const r=await c.query(`SELECT id_produk,qty_masuk FROM restocks WHERE id_restock=$1 AND status_data='aktif' FOR UPDATE`,[target]);if(!r.rowCount){await c.query('ROLLBACK');return json(404,{error:'Restock tidak ditemukan'});}const pdt=await c.query(`SELECT stok_saat_ini FROM products WHERE id_produk=$1 FOR UPDATE`,[r.rows[0].id_produk]);if(Number(pdt.rows[0].stok_saat_ini)<Number(r.rows[0].qty_masuk)){await c.query('ROLLBACK');return json(409,{error:'Restock tidak dapat dihapus karena sebagian stok sudah terjual atau digunakan'});}await c.query(`UPDATE products SET stok_saat_ini=stok_saat_ini-$1,updated_at=now() WHERE id_produk=$2`,[r.rows[0].qty_masuk,r.rows[0].id_produk]);await c.query(`UPDATE restocks SET status_data='nonaktif',updated_at=now() WHERE id_restock=$1`,[target]);await log(c,{user:u.id_login,action:'restock_nonaktif',target:'restocks',id:target,ip});await c.query('COMMIT');return json(200,{ok:true});}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}
-  }
-  return json(404,{error:'Endpoint tidak ditemukan'});
- }catch(err){console.error('DRMS API error:',err.message);return json(400,{error:'Permintaan tidak dapat diproses. Periksa kembali data yang dimasukkan.'});}
+const $=s=>document.querySelector(s);const app=$('#app');let csrf='',me=null,selected=null,products=[];
+const routes={login:'/login',dashboard:'/owner/dashboard',masterTx:'/owner/master/transaksi',masterPr:'/owner/master/produk',masterCu:'/owner/master/pelanggan',masterSu:'/owner/master/supplier',account:'/owner/akun?role=owner',txForm:'/admin/transaksi/baru',cuForm:'/admin/pelanggan/baru',txList:'/admin/transaksi',prAdmin:'/admin/produk',prForm:'/gudang/produk/baru',restock:'/gudang/restock',stock:'/gudang/stok',suForm:'/purchasing/supplier/baru',suList:'/purchasing/supplier',prPurch:'/purchasing/produk'};
+const cfg={
+ '/owner/master/transaksi':{title:'Data Master Transaksi',nav:'Data Master',tabs:[['Transaksi','/owner/master/transaksi'],['Produk','/owner/master/produk'],['Pelanggan','/owner/master/pelanggan'],['Supplier','/owner/master/supplier']],api:'/api/transactions',cols:['ID Transaksi','Tanggal Transaksi','Sumber Penjualan','Pilih Produk','Qty','Diskon','Harga Jual','Total Pembayaran','Metode Pembayaran','Catatan'],keys:['id_transaksi','tgl_transaksi','sumber_penjualan','pilih_produk','qty','diskon','harga_jual','total_pembayaran','metode_pembayaran','catatan'],export:'transactions'},
+ '/owner/master/produk':{title:'Data Master Produk',nav:'Data Master',tabs:[['Transaksi','/owner/master/transaksi'],['Produk','/owner/master/produk'],['Pelanggan','/owner/master/pelanggan'],['Supplier','/owner/master/supplier']],api:'/api/products',cols:['ID Produk','Nama Produk','Tanggal Masuk','Stok Saat Ini','Satuan','Stok Minimum','Harga Beli','Harga Jual','Nama Vendor','Catatan'],keys:['id_produk','nama_produk','tgl_masuk','stok_saat_ini','satuan','stok_minimum','harga_beli','harga_jual','nama_vendor','catatan'],export:'products'},
+ '/owner/master/pelanggan':{title:'Data Master Pelanggan',nav:'Data Master',tabs:[['Transaksi','/owner/master/transaksi'],['Produk','/owner/master/produk'],['Pelanggan','/owner/master/pelanggan'],['Supplier','/owner/master/supplier']],api:'/api/customers',cols:['ID Pelanggan','Nama Pelanggan','Nomor Telepon','Kota / Domisili'],keys:['id_pelanggan','nama_pelanggan','nomor_telepon','kota_domisili'],export:'customers'},
+ '/owner/master/supplier':{title:'Data Master Supplier',nav:'Data Master',tabs:[['Transaksi','/owner/master/transaksi'],['Produk','/owner/master/produk'],['Pelanggan','/owner/master/pelanggan'],['Supplier','/owner/master/supplier']],api:'/api/suppliers',cols:['ID Supplier','Nama Vendor','Kontak Person (PIC)','Nomor Telepon','Alamat','Catatan'],keys:['id_supplier','nama_vendor','kontak_pic','nomor_telepon','alamat','catatan'],export:'suppliers'},
+ '/admin/transaksi':{title:'Data Transaksi',nav:'Data Transaksi',api:'/api/transactions',cols:['ID Transaksi','Tanggal Transaksi','Sumber Penjualan','Pilih Produk','Qty','Diskon','Harga Jual','Total Pembayaran','Metode Pembayaran','Catatan'],keys:['id_transaksi','tgl_transaksi','sumber_penjualan','pilih_produk','qty','diskon','harga_jual','total_pembayaran','metode_pembayaran','catatan'],select:true},
+ '/admin/produk':{title:'Data Produk',nav:'Data Produk',api:'/api/products',cols:['ID Produk','Nama Produk','Stok Saat Ini','Satuan','Harga Jual','Status Stok'],keys:['id_produk','nama_produk','stok_saat_ini','satuan','harga_jual','status_stok']},
+ '/gudang/stok':{title:'Pemantauan Stok',nav:'Pemantauan Stok',api:'/api/products/monitoring',cols:['ID Restock','Tanggal Restock','Nama Produk','Qty Masuk','Stok Saat Ini','Nama Vendor','Catatan'],keys:['id_restock','tgl_restok','nama_produk','qty_masuk','stok_saat_ini','nama_vendor','catatan']},
+ '/purchasing/supplier':{title:'Data Supplier',nav:'Data Supplier',api:'/api/suppliers',cols:['ID Supplier','Nama Vendor','Kontak Person (PIC)','Nomor Telepon','Alamat','Catatan'],keys:['id_supplier','nama_vendor','kontak_pic','nomor_telepon','alamat','catatan']},
+ '/purchasing/produk':{title:'Data Produk',nav:'Data Produk',api:'/api/products',cols:['ID Produk','Nama Produk','Stok Saat Ini','Satuan','Harga Beli','Harga Jual','Nama Vendor','Catatan'],keys:['id_produk','nama_produk','stok_saat_ini','satuan','harga_beli','harga_jual','nama_vendor','catatan']}
 };
+const menus={owner:[['Dashboard','/owner/dashboard'],['Data Master','/owner/master/transaksi'],['Kelola Akun','/owner/akun?role=owner']],admin:[['Form Transaksi','/admin/transaksi/baru'],['Form Pelanggan','/admin/pelanggan/baru'],['Data Transaksi','/admin/transaksi'],['Data Produk','/admin/produk']],gudang:[['Form Produk','/gudang/produk/baru'],['Form Restock','/gudang/restock'],['Pemantauan Stok','/gudang/stok']],purchasing:[['Form Supplier','/purchasing/supplier/baru'],['Data Supplier','/purchasing/supplier'],['Data Produk','/purchasing/produk']]};
+const formConfigs={
+ '/admin/transaksi/baru':{title:'Form Transaksi',api:'/api/transactions',fields:[['id_transaksi','ID Transaksi','text',true],['tgl_transaksi','Tanggal Transaksi','date',true],['sumber_penjualan','Sumber Penjualan','select',false,['Shopee','Offline']],['id_produk','Pilih Produk','product',false],['qty','Qty','number'],['diskon','Diskon','number'],['harga_jual','Harga Jual','number',true],['total_pembayaran','Total Pembayaran','number',true],['metode_pembayaran','Metode Pembayaran','select',false,['Shopee Pay','Transfer Bank','Cash']],['catatan','Catatan','text']],actions:['Simpan','Edit','Hapus'],list:'/admin/transaksi'},
+ '/admin/pelanggan/baru':{title:'Form Pelanggan',api:'/api/customers',fields:[['id_pelanggan','ID Pelanggan','text',true],['nama_pelanggan','Nama Pelanggan','text'],['nomor_telepon','Nomor WhatsApp','tel'],['kota_domisili','Kota / Domisili','text']],actions:['Simpan','Edit','Hapus'],banner:true},
+ '/gudang/produk/baru':{title:'Form Produk',api:'/api/products',fields:[['id_produk','ID Produk','text'],['nama_produk','Nama Produk','text'],['tgl_masuk','Tanggal Masuk','date',true],['stok_saat_ini','Qty','number'],['satuan','Satuan','text'],['stok_minimum','Stok Minimum','number'],['harga_beli','Harga Beli','number'],['harga_jual','Harga Jual','number'],['nama_vendor','Nama Vendor','vendor'],['catatan','Catatan','text']],actions:['Simpan','Edit','Hapus']},
+ '/gudang/restock':{title:'Form Restock',api:'/api/restocks',fields:[['id_restock','ID Restock','text',true],['tgl_restok','Tanggal Restock','date',true],['id_produk','Nama Produk','productName'],['qty_masuk','Qty Masuk','number'],['id_supplier','Nama Vendor','vendorSelect'],['catatan','Catatan','text']],actions:['Simpan','Edit','Hapus'],photos:'restock'},
+ '/purchasing/supplier/baru':{title:'Form Supplier',api:'/api/suppliers',fields:[['id_supplier','ID Supplier','text',true],['nama_vendor','Nama Vendor','text'],['kontak_pic','Kontak Person (PIC)','text'],['nomor_telepon','Nomor Telepon','tel'],['alamat','Alamat','text'],['catatan','Catatan','text']],actions:['Simpan','Edit','Hapus'],photos:'supplier'}
+};
+function el(tag,attrs={},txt){const n=document.createElement(tag);Object.entries(attrs).forEach(([k,v])=>{if(k==='class')n.className=v;else if(k==='text')n.textContent=v;else n.setAttribute(k,v)});if(txt!==undefined)n.textContent=txt;return n}
+async function req(url,method='GET',data){const opt={method,headers:{'Content-Type':'application/json'}};if(method!=='GET'){opt.headers['X-CSRF-Token']=csrf;opt.body=JSON.stringify(data||{});}const r=await fetch(url,opt);let d={};try{d=await r.json()}catch{}if(!r.ok){if(r.status===401){location.href='/login';throw Error('Sesi berakhir')}throw Error(d.error||'Permintaan gagal')}return d}
+function current(){return location.pathname.replace(/\/$/,'')||'/login'}function goto(url){location.href=url}
+function brand(){const b=el('img',{class:'brand-logo',src:'/assets/logo.png',alt:'Logo Dunia Reptil'});return b}
+function shell(path,title,content){app.replaceChildren();const root=el('div',{class:'shell'}),side=el('aside',{class:'sidebar'}),sb=el('div',{class:'side-brand'});sb.append(brand(),el('strong',{},'Dunia Reptil Management System'));side.append(sb);const nav=el('nav',{class:'nav'});(menus[me.role]||[]).forEach(([label,url])=>{const a=el('a',{href:url},label);const base=url.split('?')[0];if((path===base)||(path.startsWith('/owner/master/')&&base==='/owner/master/transaksi')||(path.startsWith('/owner/akun')&&base==='/owner/akun'))a.classList.add('active');nav.append(a)});side.append(nav);const out=el('button',{class:'logout'},'Logout');out.onclick=async()=>{try{await req('/api/auth/logout','POST',{});}finally{csrf='';goto('/login')}};side.append(out);const work=el('section',{class:'workspace'}),inner=el('div',{class:'content'});if(title)inner.append(el('h1',{class:'page-title'},title));inner.append(content);work.append(inner);root.append(side,work);app.append(root)}
+
+function formatRupiah(value){
+  if(value===null||value===undefined||value==='')return '';
+  return 'Rp'+Number(value).toLocaleString('id-ID',{
+    maximumFractionDigits:0
+  });
+}
+
+function makeTable(cols,rows,keys,onrow){const wrap=el('div',{class:'table-wrap'}),table=el('table',{class:'data-table'}),thead=el('thead'),tr=el('tr');cols.forEach(c=>tr.append(el('th',{},c)));thead.append(tr);const tb=el('tbody');rows.forEach(row=>{const r=el('tr');keys.forEach(k=>{const cell=el('td');cell.textContent=row[k]??'';r.append(cell)});if(onrow)r.addEventListener('click',()=>onrow(row));tb.append(r)});table.append(thead,tb);wrap.append(table);return wrap}
+async function listPage(path,c){const content=el('div');if(c.tabs){const tabs=el('div',{class:'tabs'});c.tabs.forEach(([t,u])=>{const a=el('a',{href:u},t);if(path===u)a.classList.add('active');tabs.append(a)});const exp=el('button',{class:'export'},'▣  Export to Spreadsheets');exp.onclick=async()=>{try{const d=await req('/api/owner/export?table='+c.export);const csv=[Object.keys(d.rows[0]||{}).join(','),...d.rows.map(x=>Object.values(x).map(v=>'"'+String(v??'').replaceAll('"','""')+'"').join(','))].join('\r\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));a.download=c.export+'.csv';a.click();URL.revokeObjectURL(a.href)}catch(e){alert(e.message)}};tabs.append(exp);content.append(tabs)}const d=await req(c.api);const tableRows=(d.rows||[]).map(row=>{
+ if(path==='/admin/transaksi'){
+  return {
+   ...row,
+   diskon:formatRupiah(row.diskon),
+   harga_jual:formatRupiah(row.harga_jual),
+   total_pembayaran:formatRupiah(row.total_pembayaran)
+  };
+ }
+
+ if(path==='/admin/produk'){
+  return {
+   ...row,
+   harga_jual:formatRupiah(row.harga_jual)
+  };
+ }
+
+ return row;
+});
+
+content.append(makeTable(
+ c.cols,
+ tableRows,
+ c.keys,
+ c.select?row=>{
+  goto('/admin/transaksi/baru?edit='+encodeURIComponent(row.id_transaksi))
+ }:null
+));shell(path,c.title,content)}
+async function accountPage(){const role=new URLSearchParams(location.search).get('role')||'owner';if(!['owner','admin','gudang','purchasing'].includes(role))return goto('/owner/akun?role=owner');const content=el('div');const tabs=el('div',{class:'tabs'});['owner','admin','gudang','purchasing'].forEach(r=>{const a=el('a',{href:'/owner/akun?role='+r},r[0].toUpperCase()+r.slice(1));if(role===r)a.classList.add('active');tabs.append(a)});content.append(tabs);const data=await req('/api/users?role='+role);const form=el('section',{class:'form-panel account-form'});form.append(el('h3',{},'Form Edit / Hapus / Tambah Akun'));const fields=el('div',{class:'form-grid'});[['nama_lengkap','Nama','text'],['email','Email','email'],['password','Password Baru','password'],['confirm_password','Konfirmasi Password Baru','password']].forEach(([k,l,t])=>fields.append(makeField(k,l,t)));form.append(fields);let chosen='';const actions=el('div',{class:'form-actions'});[['Tambah','btn-add'],['Edit','btn-edit'],['Hapus','btn-delete'],['Batal','btn-cancel']].forEach(([label,cls])=>{const b=el('button',{class:cls},label);b.onclick=async()=>{const values=readFields(fields);try{if(label==='Batal'){chosen='';fields.querySelectorAll('input').forEach(x=>x.value='');return}if(label==='Hapus'){if(!chosen)return alert('Pilih akun pada tabel terlebih dahulu.');if(!confirm('Nonaktifkan akun ini?'))return;await req('/api/users/'+chosen,'DELETE',{});}else{values.role=role;if(label==='Tambah')await req('/api/users','POST',values);else{if(!chosen)return alert('Pilih akun pada tabel terlebih dahulu.');await req('/api/users/'+chosen,'PUT',values);}}goto('/owner/akun?role='+role)}catch(e){alert(e.message)}};actions.append(b)});form.append(actions);const table=makeTable(
+ ['ID Login','Nama Lengkap','Email','Role','Last Login'],
+ (data.rows||[]).map(row=>({
+  ...row,
+  last_login:row.last_login
+   ?new Date(row.last_login).toLocaleString('id-ID',{
+      timeZone:'Asia/Jakarta',
+      day:'2-digit',
+      month:'long',
+      year:'numeric',
+      hour:'2-digit',
+      minute:'2-digit',
+      second:'2-digit',
+      hour12:false
+    })+' WIB'
+   :'Belum pernah login'
+ })),
+ ['id_login','nama_lengkap','email','role','last_login'],
+ row=>{
+  chosen=row.id_login;
+  setFields(fields,{nama_lengkap:row.nama_lengkap,email:row.email})
+ }
+);content.append(table,form);shell('/owner/akun','Kelola Akun – '+role[0].toUpperCase()+role.slice(1),content)}
+function makeField(key,label,type='text',readonly=false,opts){const wrap=el('div',{class:'field'});wrap.append(el('label',{for:'f_'+key},label));let input;if(type==='select'||type==='product'||type==='productName'||type==='vendor'||type==='vendorSelect'){input=el('select',{id:'f_'+key,name:key});input.append(el('option',{value:''},''));if(opts)opts.forEach(v=>input.append(el('option',{value:v},v)));}else input=el('input',{id:'f_'+key,name:key,type:type==='date'?'date':type==='number'?'number':type==='tel'?'tel':type==='password'?'password':'text'});if(readonly){input.readOnly=true;input.classList.add('readonly')}if(type==='number'){input.min='0';input.step='any'}wrap.append(input);return wrap}
+function readFields(box){const o={};box.querySelectorAll('input,select,textarea').forEach(x=>o[x.name]=x.value);return o}function setFields(box,o){box.querySelectorAll('input,select,textarea').forEach(x=>{if(o[x.name]!==undefined)x.value=o[x.name]??''})}
+async function loadLookups(){const p=await req(me.role==='admin'?'/api/products?mode=lookup':'/api/products');const s=me.role==='gudang'?await req('/api/suppliers'):{rows:[]};products=p.rows||[];return {products,suppliers:s.rows||[]}}
+async function formPage(path,c){const content=el('div');const panel=el('section',{class:'form-panel'}),grid=el('div',{class:'form-grid'});const lookups=['/admin/transaksi/baru','/gudang/restock','/gudang/produk/baru'].includes(path)?await loadLookups():null;
+ c.fields.forEach(([key,label,type,ro,opts])=>{let field;if(type==='product'||type==='productName'||type==='vendor'||type==='vendorSelect'){field=makeField(key,label,'select',ro);const select=field.querySelector('select');if(type==='product'||type==='productName')lookups.products.forEach(p=>select.append(el('option',{value:p.id_produk},p.nama_produk)));else if(type==='vendor')lookups.suppliers.forEach(s=>select.append(el('option',{value:s.nama_vendor},s.nama_vendor)));else lookups.suppliers.forEach(s=>select.append(el('option',{value:s.id_supplier},s.nama_vendor)));}else field=makeField(key,label,type,ro,opts);if(key==='catatan'||key==='alamat')field.classList.add('full');grid.append(field)});panel.append(grid);const actions=el('div',{class:'form-actions'});c.actions.forEach(label=>{const cls=label==='Simpan'?'btn-save':label==='Edit'?'btn-edit':label==='Hapus'?'btn-delete':'btn-cancel';const b=el('button',{class:cls},label);b.onclick=async()=>{const v=readFields(grid);try{if(label==='Simpan'){if(path==='/admin/transaksi/baru'){const p=products.find(x=>x.id_produk===v.id_produk);v.diskon=Number(v.diskon||0);v.qty=Number(v.qty);const saved=await req(c.api,'POST',v);grid.querySelector('[name=id_transaksi]').value=saved.id_transaksi||'';alert('Transaksi berhasil disimpan.');}else if(path==='/gudang/produk/baru'){const sup=lookups.suppliers.find(s=>s.nama_vendor===v.nama_vendor);v.id_supplier=sup?.id_supplier||null;v.stok_saat_ini=Number(v.stok_saat_ini);v.stok_minimum=Number(v.stok_minimum);v.harga_beli=Number(v.harga_beli);v.harga_jual=Number(v.harga_jual);const saved=await req(c.api,'POST',v);grid.querySelector('[name=id_produk]').value=saved.row?.id_produk||'';alert('Produk berhasil disimpan.')}else if(path==='/gudang/restock'){v.qty_masuk=Number(v.qty_masuk);const saved=await req(c.api,'POST',v);grid.querySelector('[name=id_restock]').value=saved.id_restock||'';alert('Restock berhasil disimpan.')}else{const saved=await req(c.api,'POST',v);const idField=grid.querySelector('[name=id_pelanggan],[name=id_supplier]');if(idField)idField.value=saved.row?.id_pelanggan||saved.row?.id_supplier||'';}grid.querySelectorAll('input,select').forEach(x=>{if(!x.readOnly)x.value=''});}else if(label==='Edit'){const idkey=Object.keys(v).find(k=>k.startsWith('id_'));const idval=v[idkey];if(!idval)return alert('Pilih data terlebih dahulu.');if(path==='/admin/transaksi/baru'){await req(c.api+'/'+idval,'PUT',v)}else await req(c.api+'/'+idval,'PUT',v);alert('Data berhasil diperbarui.')}else if(label==='Hapus'){const idkey=Object.keys(v).find(k=>k.startsWith('id_'));if(!v[idkey])return alert('Masukkan/pilih ID data terlebih dahulu.');if(!confirm('Hapus data ini?'))return;await req(c.api+'/'+v[idkey],'DELETE',{});alert('Data berhasil dinonaktifkan.')} }catch(e){alert(e.message)}};actions.append(b)});panel.append(actions);content.append(panel);
+ if(c.banner){const img=el('img',{class:'banner',src:'/assets/crocodile-banner.jpg',alt:'Buaya di tepi rawa'});content.append(img)}if(c.photos){const row=el('div',{class:'photo-row'});for(let i=1;i<=3;i++)row.append(el('img',{src:`/assets/${c.photos}-${i}.jpg`,alt:'Foto reptil'}));content.append(row)}
+ if(path==='/admin/transaksi/baru'){
+  const prod=grid.querySelector('[name=id_produk]'),qty=grid.querySelector('[name=qty]'),disc=grid.querySelector('[name=diskon]'),price=grid.querySelector('[name=harga_jual]'),total=grid.querySelector('[name=total_pembayaran]');const update=()=>{const p=products.find(x=>x.id_produk===prod.value);price.value=p?Number(p.harga_jual).toFixed(2):'';total.value=p&&qty.value?Math.max(0,Number(p.harga_jual)*Number(qty.value)-Number(disc.value||0)).toFixed(2):''};[prod,qty,disc].forEach(x=>x.addEventListener('input',update));const now=new Date();grid.querySelector('[name=tgl_transaksi]').value=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(now);const editId=new URLSearchParams(location.search).get('edit');if(editId){try{const r=(await req('/api/transactions/'+encodeURIComponent(editId))).row;setFields(grid,r);update()}catch(e){alert(e.message)}}
+ }
+ if(path==='/gudang/produk/baru'){grid.querySelector('[name=tgl_masuk]').value=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date())}
+ if(path==='/gudang/restock'){grid.querySelector('[name=tgl_restok]').value=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(new Date())}
+ shell(path,c.title,content)}
+async function dashboard(){const content=el('div');const date=el('div',{class:'dashboard-date'});date.append(el('div',{class:'date-'},'Tanggal Hari Ini'));const today=el('div',{class:'date-chip'});date.append(today,el('div',{class:'date-rule'}));content.append(date);const top=el('div',{class:'dash-top'}),filter=el('section',{class:'panel filter-panel'});
+
+const filterTitle=el('div',{class:'filter-title'});
+filterTitle.style.cssText='display:flex;align-items:center;justify-content:space-between;width:100%;';
+
+filterTitle.append(el('h3',{},'Tanggal Transaksi'));
+
+const reset=el('button',{type:'button',title:'Refresh Filter','aria-label':'Refresh Filter'},'↻');
+reset.style.cssText='background:transparent;border:none;box-shadow:none;padding:0 4px;font-size:22px;line-height:1;cursor:pointer;color:inherit;transform:translateY(-5px);';
+
+filterTitle.append(reset);
+filter.append(filterTitle);const row=el('div',{class:'filter-row'}),start=el('input',{type:'date'}),end=el('input',{type:'date'});start.setAttribute('aria-label','Tanggal Mulai');end.setAttribute('aria-label','Tanggal Selesai');row.append(start,end);const range1=el('input',{type:'range',min:0,max:100,value:0}),range2=el('input',{type:'range',min:0,max:100,value:100});range1.className=range2.className='range-pair';filter.append(row,range1,range2);top.append(filter);const kpis=el('div',{class:'kpis'});['Total Pendapatan','Total Pendapatan','Total Keuntungan','Total Pendapatan'].forEach((t,i)=>{const k=el('div',{class:'kpi'});k.append(el('strong',{},t),el('span',{},'Rp0'));kpis.append(k)});top.append(kpis);content.append(top);const mid=el('div',{class:'dash-middle'}),pie=el('section',{class:'chart-panel'}),line=el('section',{class:'chart-panel'});pie.append(el('h3',{},'Pendapatan Setiap Channel Penjualan'));line.append(el('h3',{},'Grafik Tren Penjualan'),el('div',{class:'empty-chart'}));mid.append(pie,line);content.append(mid);const bottom=el('div',{class:'dash-bottom'}),stock=el('section',{class:'chart-panel'}),best=el('section',{class:'chart-panel'});stock.append(el('h3',{},'Daftar Stok Menipis dan Habis'));best.append(el('h3',{},'Lima Produk Terlaris'),el('div',{class:'empty-chart'}));const st=el('table',{class:'stock-table'}),head=el('tr');['ID Produk','Nama Produk','Jumlah'].forEach(x=>head.append(el('th',{},x)));st.append(el('thead'));st.querySelector('thead').append(head);st.append(el('tbody'));stock.append(st);bottom.append(stock,best);content.append(bottom);
+ async function refresh(){const q=new URLSearchParams();if(start.value)q.set('start',start.value);if(end.value)q.set('end',end.value);const d=await req('/api/owner/dashboard?'+q);today.textContent=d.today;const vals=[d.kpi.revenue,d.kpi.revenue,d.kpi.profit,d.kpi.revenue];kpis.querySelectorAll('span').forEach((x,i)=>x.textContent='Rp'+Number(vals[i]).toLocaleString('id-ID'));st.querySelector('tbody').replaceChildren();(d.low_stock||[]).forEach(x=>{const r=el('tr');[x.id_produk,x.nama_produk,x.jumlah].forEach(v=>r.append(el('td',{},String(v))));st.querySelector('tbody').append(r)});pie.querySelectorAll('.chart-area').forEach(x=>x.remove());if((d.channels||[]).length){const area=el('div',{class:'chart-area pie-layout'});const total=d.channels.reduce((a,x)=>a+Number(x.total),0);const shopee=Number(d.channels.find(x=>x.sumber_penjualan==='Shopee')?.total||0),offline=Number(d.channels.find(x=>x.sumber_penjualan==='Offline')?.total||0);const pct=total?shopee/total*100:0;const circle=el('div',{class:'pie-chart'});circle.style.background=`conic-gradient(#f6a04d 0 ${pct}%,#ffda4d ${pct}% 100%)`;const legend=el('div',{class:'pie-legend'});legend.append(el('p',{},`Shopee  Rp${shopee.toLocaleString('id-ID')}`),el('p',{},`Offline  Rp${offline.toLocaleString('id-ID')}`));area.append(circle,legend);pie.append(area)}const lc=line.querySelector('.empty-chart');lc.replaceChildren();if((d.trends||[]).length){const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 500 150');const max=Math.max(...d.trends.map(x=>Number(x.total)),1);const pts=d.trends.map((x,i)=>`${20+i*460/Math.max(d.trends.length-1,1)},${130-Number(x.total)/max*110}`).join(' ');const poly=document.createElementNS('http://www.w3.org/2000/svg','polyline');poly.setAttribute('points',pts);poly.setAttribute('fill','none');poly.setAttribute('stroke','#87964d');poly.setAttribute('stroke-width','3');svg.append(poly);lc.append(svg)}const bc=best.querySelector('.empty-chart');bc.replaceChildren();if((d.best_sellers||[]).length){d.best_sellers.forEach(x=>{const wrap=el('div');wrap.style.cssText='display:flex;align-items:center;gap:10px;margin:10px 0';wrap.append(el('span',{text:x.nama_produk}));const bar=el('div');bar.style.cssText=`height:13px;background:#b7aa80;width:${Math.max(2,Number(x.qty)/Math.max(...d.best_sellers.map(y=>Number(y.qty)))*65)}%`;wrap.append(bar,el('small',{text:String(x.qty)}));bc.append(wrap)})}}
+ const todayDate=new Date();const base=new Date(todayDate);base.setDate(base.getDate()-365);const iso=d=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Jakarta'}).format(d);const fromSlider=v=>{const d=new Date(base);d.setDate(base.getDate()+Math.round(Number(v)*365/100));return iso(d)};const toSlider=v=>{if(!v)return 0;return Math.max(0,Math.min(100,Math.round((new Date(v)-base)/86400000*100/365)))};reset.onclick=()=>{start.value='';end.value='';range1.value=0;range2.value=100;refresh()};[start,end].forEach(x=>x.addEventListener('change',()=>{if(x===start)range1.value=toSlider(x.value);else range2.value=toSlider(x.value);refresh()}));range1.oninput=()=>{if(Number(range1.value)>Number(range2.value))range1.value=range2.value;start.value=fromSlider(range1.value)};range1.onchange=refresh;range2.oninput=()=>{if(Number(range2.value)<Number(range1.value))range2.value=range1.value;end.value=fromSlider(range2.value)};range2.onchange=refresh;await refresh();shell('/owner/dashboard','',content)}
+
+async function login(){
+ app.replaceChildren();
+ const page=el('div',{class:'login-page'}),left=el('div');
+ const loginBrand=el('div',{class:'login-brand'});
+ loginBrand.append(
+  brand(),
+  el('span',{},'Dunia Reptil Management System')
+ );
+ left.append(
+  loginBrand,
+  el('div',{class:'welcome'},'Selamat Datang\nKembali')
+ );
+ const card=el('form',{class:'login-card'});
+ card.append(el('h2',{},'Silahkan Login Terlebih Dahulu!'));
+ const email=makeField('email','Email','email');
+ const pass=makeField('password','Password','password');
+ email.querySelector('input').placeholder='(Masukkan Email)';
+ pass.querySelector('input').placeholder='(Masukkan Password)';
+ card.append(email,pass);
+ const msg=el('div');
+ card.append(msg);
+ const btn=el('button',{class:'login-submit',type:'submit'},'Login');
+ card.append(btn);
+ card.onsubmit=async e=>{
+  e.preventDefault();
+  msg.textContent='';
+  try{
+   const d=await req('/api/auth/login','POST',{
+    email:email.querySelector('input').value,
+    password:pass.querySelector('input').value
+   });
+   csrf=d.csrf_token;
+   goto(({
+    owner:'/owner/dashboard',
+    admin:'/admin/transaksi/baru',
+    gudang:'/gudang/produk/baru',
+    purchasing:'/purchasing/supplier/baru'
+   })[d.user.role]);
+  }catch(err){
+   msg.className='message';
+   msg.textContent=err.message;
+  }
+ };
+ page.append(left,card);
+ app.append(page);
+}
+async function boot(){const path=current();if(path==='/login'||path==='/'){return login()}try{const d=await req('/api/me');me=d.user;csrf=d.csrf_token}catch{return goto('/login')}const rolePath=path.startsWith('/owner')?'owner':path.startsWith('/admin')?'admin':path.startsWith('/gudang')?'gudang':path.startsWith('/purchasing')?'purchasing':null;if(!rolePath||rolePath!==me.role){return goto(({owner:'/owner/dashboard',admin:'/admin/transaksi/baru',gudang:'/gudang/produk/baru',purchasing:'/purchasing/supplier/baru'})[me.role])}if(path==='/owner/dashboard')return dashboard();if(path.startsWith('/owner/akun'))return accountPage();if(cfg[path])return listPage(path,cfg[path]);if(formConfigs[path])return formPage(path,formConfigs[path]);goto(({owner:'/owner/dashboard',admin:'/admin/transaksi/baru',gudang:'/gudang/produk/baru',purchasing:'/purchasing/supplier/baru'})[me.role])}
+boot().catch(e=>{app.replaceChildren(el('div',{class:'message'},e.message))});
